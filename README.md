@@ -1,6 +1,8 @@
 # GarageBand To MIDI
 
-Reverse-engineered extractor for GarageBand `.band` projects on macOS.
+I stupidly recorded some MIDI in GarageBand and didn't realize there wasn't a way to export it, without paying $200 to Apple to buy Logic Pro.
+
+This project reverse-engineered an extractor for GarageBand `.band` projects on macOS.
 
 ## What It Does
 
@@ -21,12 +23,11 @@ That means:
 - Yes: multiple MIDI channels inside a decoded section are preserved.
 - Yes: multiple decoded sections in a project are exported.
 - Not yet guaranteed: arbitrary large GarageBand projects with many instrument tracks will always be mapped one-for-one, because the full track/region/trim graph is still only partially reverse-engineered.
+- No: the extractor does not yet handle cross-track timing or region trimming.
 
 ## Install
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
@@ -38,4 +39,4 @@ python extract_garageband_midi.py /path/to/project.band --output-dir /path/to/ou
 
 ## Research Notes
 
-The reverse-engineering log lives in [GARAGEBAND_TO_MIDI.md](/Users/edward/projects/garageband-to-midi/GARAGEBAND_TO_MIDI.md).
+The reverse-engineering log lives in `GARAGEBAND_TO_MIDI.md`.

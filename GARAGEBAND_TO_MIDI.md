@@ -2,12 +2,12 @@
 
 ## Goal
 
-Extract a usable `.mid` file from [songs/lulu/drums_garageband.band](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band).
+Extract a usable `.mid` file from `drums_garageband.band`.
 
 ## Progress Log
 
-1. Confirmed that the GarageBand project is a macOS bundle with a top-level XML `projectData` file and an alternate binary state at [songs/lulu/drums_garageband.band/Alternatives/000/ProjectData](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band/Alternatives/000/ProjectData).
-2. Parsed the top-level [songs/lulu/drums_garageband.band/projectData](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band/projectData) plist and found the actual song payload embedded as a 114,302-byte `NS.data` blob under `DfLogicModelLogicSong`.
+1. Confirmed that the GarageBand project is a macOS bundle with a top-level XML `projectData` file and an alternate binary state at `drums_garageband.band/Alternatives/000/ProjectData`.
+2. Parsed the top-level `drums_garageband.band/projectData` plist and found the actual song payload embedded as a 114,302-byte `NS.data` blob under `DfLogicModelLogicSong`.
 3. Tested the public extractor from [GBExtractorPublic](https://github.com/spiteface/GBExtractorPublic). It decoded the top-level blob successfully but produced no `.mid` files for this project.
 4. Compared the public extractor's assumptions against this bundle and found the mismatch:
    `GBExtractorPublic` expects note-bearing section headers with `recType == 2`.
@@ -19,12 +19,12 @@ Extract a usable `.mid` file from [songs/lulu/drums_garageband.band](/Users/edwa
    `51` MIDI controller events.
    Tempo `120.0 BPM`.
    Time signature `4/4`.
-7. Added a local extractor at [scripts/extract_garageband_midi.py](/Users/edward/Projects/drum-align/scripts/extract_garageband_midi.py) that:
+7. Added a local extractor at `extract_garageband_midi.py` that:
    Reads both XML `projectData` blobs and raw `Alternatives/*/ProjectData`.
    Accepts section record types `2` and `3`.
    Chooses the candidate source with the most note events.
    Writes `.mid` output for the extracted section(s).
-8. Ran the local extractor and verified the written [songs/lulu/drums_garageband.mid](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.mid) by reading it back with `mido`:
+8. Ran the local extractor and verified the written `drums_garageband.mid` by reading it back with `mido`:
    MIDI format `0`.
    Ticks per beat `960`.
    Music track note-on count `478`.
@@ -47,7 +47,7 @@ Extract a usable `.mid` file from [songs/lulu/drums_garageband.band](/Users/edwa
 14. Repeated the same `TraceWClockWithSignature(38400 << 32, beatsPerBar, 4, 240)` test for `3/4`, `4/4`, `5/4`, and `6/4` and got `1 1 1 1 1` every time.
    Conclusion: GarageBand's internal song-clock zero is a fixed `40` quarter notes before bar `1`, which is `38400` ticks at the project's `960` PPQ.
 15. Updated the extractor to subtract that structural GarageBand clock offset instead of trimming from the first note.
-   Re-ran the export and verified the regenerated [songs/lulu/drums_garageband.mid](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.mid):
+   Re-ran the export and verified the regenerated `drums_garageband.mid`:
    First note at tick `0`.
    Last note end at tick `176222`.
    `478` note-on events.
@@ -58,7 +58,7 @@ Extract a usable `.mid` file from [songs/lulu/drums_garageband.band](/Users/edwa
 
 The timing/alignment problem is not in the raw note stream alone. The project has a small object graph around the note blob:
 
-1. The GarageBand track object is [Alternatives/000/ProjectData](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band/Alternatives/000/ProjectData) record `qeSM recType=3 sub=23 recNo=4`, named `drums_garageband`.
+1. The GarageBand track object is `drums_garageband.band/Alternatives/000/ProjectData` record `qeSM recType=3 sub=23 recNo=4`, named `drums_garageband`.
 2. That track's companion `qSvE recType=1 sub=23 recNo=4 midiId=49 len=96` contains a child reference to `record_number=100`.
 3. `record_number=100` is `qeSM recType=3 sub=23 recNo=100`, named `Bluebird`.
 4. The actual note events live in the companion `qSvE recType=1 sub=23 recNo=100 midiId=24 len=16128`.
@@ -355,7 +355,7 @@ That is the next target. The remaining work is to either:
 ## Dead Ends And Failures So Far
 
 1. Rebasing the extracted notes to the first note tick made the MIDI look cleaner, but it is only a heuristic. It does not answer where GarageBand says the region starts and ends in song time, so it is not acceptable as the final fix.
-2. The top-level XML [projectData](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band/projectData) contains a smaller `DfLogicModelLogicSong` blob, but this project's useful note-bearing section still comes from [Alternatives/000/ProjectData](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band/Alternatives/000/ProjectData).
+2. The top-level XML `drums_garageband.band/projectData` contains a smaller `DfLogicModelLogicSong` blob, but this project's useful note-bearing section still comes from `drums_garageband.band/Alternatives/000/ProjectData`.
 3. Searching the `karT` UUID bytes inside the project and the GarageBand app bundle did not produce symbolic field names, so those UUIDs alone were not enough to label the slots.
 4. `MACore.framework` exports `TClock`, `TLength`, `WClock`, and `WLength`, but disassembly showed the simple clock/length constructors are identity wrappers. That ruled out one possible hidden conversion layer, but did not yet expose the serialized field order.
 5. The first round of manual hex dumps used a `32`-byte record header. The actual on-disk record header is `36` bytes, so those old byte offsets were not trustworthy. The extractor itself was already correct because it used the full `HEADER_FORMAT`.
@@ -366,31 +366,27 @@ That is the next target. The remaining work is to either:
 Install the two parser/writer dependencies:
 
 ```bash
-python3 -m venv /tmp/gb-midi
-source /tmp/gb-midi/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install bitstring MIDIUtil
 ```
 
 Run the extractor:
 
 ```bash
-python scripts/extract_garageband_midi.py songs/lulu/drums_garageband.band --output-dir songs/lulu
+python extract_garageband_midi.py /path/to/project.band --output-dir /path/to/output
 ```
 
 Expected output for this repo:
 
 ```text
-Selected source: /Users/edward/Projects/drum-align/songs/lulu/drums_garageband.band/Alternatives/000/ProjectData
-Wrote /Users/edward/Projects/drum-align/songs/lulu/drums_garageband.mid | section='Bluebird' notes=478 cc=51 raw_first_note_tick=38400 applied_tick_offset=38400 tempo=120.0 time_signature=4/4
+Selected source: /path/to/project.band/Alternatives/000/ProjectData
+Wrote /path/to/output/drums_garageband.mid | section='Bluebird' notes=478 cc=51 raw_first_note_tick=38400 applied_tick_offset=38400 tempo=120.0 time_signature=4/4
 ```
 
 ## Result
 
-The working source of truth for this project is the alternate project data, not the top-level XML wrapper. The extracted MIDI file should be:
-
-[songs/lulu/drums_garageband.mid](/Users/edward/Projects/drum-align/songs/lulu/drums_garageband.mid)
-
-Note: the repo's `.gitignore` ignores `songs/`, so this MIDI file exists on disk locally but will not appear in `git status`.
+The working source of truth for this project is the alternate project data, not the top-level XML wrapper. The extracted MIDI file should be `drums_garageband.mid`.
 
 ## Interpretation
 
