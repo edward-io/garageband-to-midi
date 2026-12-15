@@ -22,6 +22,7 @@ from typing import Iterable
 
 from bitstring import ConstBitStream
 from midiutil import MIDIFile
+from typing import cast
 
 
 TEMPO_OFFSET_BITS = 0x550
@@ -249,6 +250,9 @@ def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
         associated_midi_id, section_name_length = stream.readlist(
             "pad:40, uintle:32, pad:32, uintle:16"
         )
+
+        assert isinstance(section_name_length, int)
+
         if section_name_length > 2048:
             continue
 
@@ -259,6 +263,9 @@ def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
             )
         except Exception:
             continue
+
+        assert isinstance(record_number, int)
+        assert isinstance(associated_midi_id, int)
 
         sections_by_key[(record_number, associated_midi_id)] = (
             section_name,
@@ -277,7 +284,11 @@ def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
         if record_type != 1:
             continue
 
-        section_key = (record_number, record_midi_id)
+        assert isinstance(record_number, int)
+        assert isinstance(record_midi_id, int)
+        assert isinstance(data_length, int)
+
+        section_key: tuple[int, int] = (record_number, record_midi_id)
         section_info = sections_by_key.get(section_key)
         if section_info is None:
             continue
@@ -299,8 +310,9 @@ def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
             channel = midi_cmd & 0x0F
 
             if 0x90 <= midi_cmd <= 0x9F:
-                event_time, velocity, note = stream.readlist(
-                    "pad:24, uintle:32, pad:24, uintle:8, uintle:8"
+                event_time, velocity, note = cast(
+                    list[int],
+                    stream.readlist("pad:24, uintle:32, pad:24, uintle:8, uintle:8")
                 )
                 stream.read("pad:24")
                 stream.read("bytes:7")
