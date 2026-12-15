@@ -963,6 +963,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         help="Directory for extracted MIDI files (default: project parent directory)",
     )
+    parser.add_argument(
+        "-full",
+        action="store_true",
+        help="Export the full song arrangement instead of individual sections",
+    )
     return parser.parse_args()
 
 
@@ -1011,7 +1016,7 @@ def main() -> int:
     layouts = extract_region_layouts(best_candidate)
     references = extract_arrangement(best_candidate, best_sections)
 
-    if references:
+    if args.full and references:
         output_path = output_dir / f"{sanitize_filename(project_dir.stem)}.mid"
         drum_slots, programs_by_slot = detect_track_instruments(best_candidate)
         print(f"Detected drum slots: {sorted(hex(slot) for slot in drum_slots)}")

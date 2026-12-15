@@ -37,6 +37,11 @@ pip install -r requirements.txt
 python extract_garageband_midi.py /path/to/project.band --output-dir /path/to/output
 ```
 
+To export the full song, use:
+```bash
+python extract_garageband_midi.py /path/to/project.band --output-dir /path/to/output -full
+```
+
 ## Research Notes
 
 The reverse-engineering log lives in `GARAGEBAND_TO_MIDI.md`.
