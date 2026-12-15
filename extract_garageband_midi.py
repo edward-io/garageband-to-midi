@@ -492,14 +492,10 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    project_dir = args.project_dir.resolve()
-    output_dir = (args.output_dir or project_dir.parent).resolve()
-
+def get_candidate_results(project_dir):
     if not project_dir.is_dir():
         raise SystemExit(f"Project directory not found: {project_dir}")
-
+    
     candidates = list(iter_candidate_blobs(project_dir))
     if not candidates:
         raise SystemExit(f"No candidate project data found in {project_dir}")
@@ -514,13 +510,26 @@ def main() -> int:
         ),
         reverse=True,
     )
+    return candidate_results
 
+def get_best_data(candidate_results):
     best_candidate, best_sections = candidate_results[0]
     if not best_sections:
         lines = ["No MIDI-bearing sections were found."]
         for candidate, sections in candidate_results:
             lines.append(f"- {candidate.source_label}: {summarise_sections(sections)}")
         raise SystemExit("\n".join(lines))
+
+    return best_candidate, best_sections
+    
+
+def main() -> int:
+    args = parse_args()
+    project_dir = args.project_dir.resolve()
+    output_dir = (args.output_dir or project_dir.parent).resolve()
+
+    candidate_results = get_candidate_results(project_dir)
+    best_candidate, best_sections = get_best_data(candidate_results)
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
