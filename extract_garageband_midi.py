@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import plistlib
+import struct
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,7 @@ from typing import cast
 TEMPO_OFFSET_BITS = 0x550
 TIME_SIGNATURE_OFFSET_BITS = 0x7D0
 MARKERS = ("0x71537645", "0x7165534D")  # qSvE, qeSM
-SECTION_RECORD_TYPES = {2, 3}
+SECTION_RECORD_TYPES = {2, 3, 5} # At this time, I don't know that type 4 exists.
 TICKS_PER_QUARTER_NOTE = 960
 # MACore's WClock zero sits 40 quarter notes before bar 1, so GarageBand song
 # events need a structural 38,400 tick shift to line standard MIDI bar 1 up
@@ -39,6 +40,35 @@ HEADER_FORMAT = (
     "2*pad:32, pad:16, uintle:32, pad:32"
 )
 VALID_FILENAME_CHARS = frozenset("._- ")
+
+REGION_PREFIX_FORMAT = "pad:64, uintle:32, pad:32, uintle:16"
+REGION_NAME_OFFSET = 18
+REGION_LENGTH_OFFSET = 60
+REGION_START_OFFSET = 224
+
+ARRANGEMENT_REFERENCE_FORMAT = (
+    "uintle:32, uintle:32, pad:64, uintle:32, "
+    "pad:64, uintle:32, uintle:32"
+)
+ARRANGEMENT_REFERENCE_SIZE = 80
+ARRANGEMENT_TRAILER_SIZE = 16
+ARRANGEMENT_REFERENCE_TAG = 0x20
+ARRANGEMENT_TRAILER_TAG = 0xF1
+ARRANGEMENT_CLOCK_OFFSET = 36 * TICKS_PER_QUARTER_NOTE
+UNBOUNDED_REGION_LENGTH = 0x3FFFFFFF
+
+@dataclass(frozen=True)
+class RegionLayout:
+    length_ticks: int
+    start_tick: int
+
+
+@dataclass(frozen=True)
+class ArrangementReference:
+    record_number: int
+    track_slot: int
+    start_tick: int
+    expanded_length_ticks: int
 
 
 @dataclass
@@ -218,6 +248,253 @@ def shift_events_to_garageband_bar_one(
         offset_tick,
     )
 
+
+def extract_region_layouts(
+    candidate: CandidateBlob,
+) -> dict[tuple[int, int], RegionLayout]:
+    stream = ConstBitStream(candidate.blob)
+    layouts: dict[tuple[int, int], RegionLayout] = {}
+
+    offsets = list(stream.findall(MARKERS[1], bytealigned=True))
+
+    for offset in offsets:
+        stream.pos = offset
+        record_type, _, record_number, _, data_length = cast(
+            list[int], stream.readlist(HEADER_FORMAT)
+        )
+        if record_type != 5:
+            continue
+
+        payload_start = stream.bytepos
+        if payload_start + data_length > len(candidate.blob):
+            continue
+
+        associated_midi_id, name_length = cast(
+            list[int], stream.readlist(REGION_PREFIX_FORMAT)
+        )
+
+        field_start = (
+            REGION_NAME_OFFSET + name_length + name_length % 2
+        )
+        if (
+            name_length > 2048
+            or field_start + REGION_START_OFFSET + 4 > data_length
+        ):
+            continue
+
+        stream.bytepos = payload_start + field_start + REGION_LENGTH_OFFSET
+        length_ticks = cast(int, stream.read("uintle:32"))
+
+        stream.bytepos = payload_start + field_start + REGION_START_OFFSET
+        start_tick = cast(int, stream.read("uintle:32"))
+
+        layouts[(record_number, associated_midi_id)] = RegionLayout(
+            length_ticks=length_ticks,
+            start_tick=start_tick,
+        )
+
+    return layouts
+
+def extract_arrangement(
+    candidate: CandidateBlob,
+    sections: list[ExtractedSection],
+) -> list[ArrangementReference]:
+    stream = ConstBitStream(candidate.blob)
+    sections_by_number = {
+        section.record_number: section for section in sections
+    }
+
+    if len(sections_by_number) != len(sections):
+        raise ValueError("Duplicate MIDI section record numbers")
+
+    matches: list[list[ArrangementReference]] = []
+    marker_offsets = list(stream.findall(MARKERS[0], bytealigned=True))
+
+    for offset in marker_offsets:
+        stream.pos = offset
+        record_type, subtype, record_number, midi_id, data_length = cast(
+            list[int], stream.readlist(HEADER_FORMAT)
+        )
+
+        if record_type != 1:
+            continue
+
+        reference_bytes = data_length - ARRANGEMENT_TRAILER_SIZE
+        if (
+            reference_bytes <= 0
+            or reference_bytes % ARRANGEMENT_REFERENCE_SIZE != 0
+        ):
+            continue
+
+        payload_start = stream.bytepos
+        payload_end = payload_start + data_length
+
+        if payload_end > len(candidate.blob):
+            raise ValueError(
+                f"Record {record_number}: payload exceeds file boundary"
+            )
+
+        reference_count = reference_bytes // ARRANGEMENT_REFERENCE_SIZE
+        references: list[ArrangementReference] = []
+        unknown_tags: set[int] = set()
+        rejection_reason = ""
+
+        for index in range(reference_count):
+            stream.bytepos = (
+                payload_start + index * ARRANGEMENT_REFERENCE_SIZE
+            )
+
+            tag, position, slot, length, target = cast(
+                list[int],
+                stream.readlist(ARRANGEMENT_REFERENCE_FORMAT),
+            )
+
+            if target not in sections_by_number:
+                rejection_reason = (
+                    f"reference {index}: unknown target Record {target}"
+                )
+                break
+
+            if position < ARRANGEMENT_CLOCK_OFFSET:
+                rejection_reason = (
+                    f"reference {index}: invalid position {position}"
+                )
+                break
+
+            if tag != ARRANGEMENT_REFERENCE_TAG:
+                unknown_tags.add(tag)
+
+            references.append(
+                ArrangementReference(
+                    record_number=target,
+                    track_slot=slot,
+                    start_tick=position - ARRANGEMENT_CLOCK_OFFSET,
+                    expanded_length_ticks=length,
+                )
+            )
+
+        if rejection_reason:
+            if len(references) >= 2:
+                raise ValueError(
+                    f"Record {record_number} "
+                    f"(subtype={subtype}, midi_id={midi_id}): "
+                    f"parsed {len(references)}/{reference_count} references; "
+                    f"{rejection_reason}"
+                )
+            continue
+
+        if len(references) != reference_count:
+            continue
+
+        if unknown_tags:
+            print(
+                f"Record {record_number}: unclassified reference tags "
+                f"{sorted(hex(tag) for tag in unknown_tags)}"
+            )
+
+        matches.append(references)
+
+    if len(matches) > 1:
+        raise ValueError(
+            f"Multiple arrangement records matched: {len(matches)}"
+        )
+
+    if not matches:
+        return []
+
+    print(f"Arrangement found: {len(matches[0])} references")
+    return matches[0]
+
+
+def write_arrangement_midi(
+    sections: list[ExtractedSection],
+    references: list[ArrangementReference],
+    layouts: dict[tuple[int, int], RegionLayout],
+    output_path: Path,
+    drum_slots: set[int],
+) -> None:
+    by_number = {section.record_number: section for section in sections}
+    if len(by_number) != len(sections):
+        raise ValueError("Duplicate section record numbers")
+
+    slots = list(dict.fromkeys(ref.track_slot for ref in references))
+    track_by_slot = {slot: index for index, slot in enumerate(slots)}
+    drum_slots = drum_slots.intersection(track_by_slot)
+    if len(slots) - len(drum_slots) > 15:
+        raise ValueError("Too many melodic tracks for unique MIDI channels")
+    melodic_channels = iter(channel for channel in range(16) if channel != 9)
+    channel_by_slot = {
+        slot: 9 if slot in drum_slots else next(melodic_channels)
+        for slot in slots
+    }
+
+    midi = MIDIFile(
+        numTracks=len(slots),
+        file_format=1,
+        ticks_per_quarternote=TICKS_PER_QUARTER_NOTE,
+        eventtime_is_ticks=True,
+    )
+
+    metadata = sections[0]
+    midi.addTempo(0, 0, metadata.tempo_bpm)
+    midi.addTimeSignature(
+        0, 0, metadata.numerator, metadata.denominator_power,
+        clocks_per_tick=24, notes_per_quarter=8,
+    )
+
+    for slot, track in track_by_slot.items():
+        midi.addTrackName(track, 0, f"Track {slot:X}")
+
+    for ref in references:
+        section = by_number[ref.record_number]
+        layout = layouts[(section.record_number, section.midi_id)]
+
+        if ref.start_tick != layout.start_tick:
+            raise ValueError("Region placement mismatch")
+        if layout.length_ticks <= 0:
+            raise ValueError("Invalid region length")
+
+        expanded = ref.expanded_length_ticks
+        if expanded == UNBOUNDED_REGION_LENGTH:
+            expanded = layout.length_ticks
+
+        repeat_count, remainder = divmod(expanded, layout.length_ticks)
+        if remainder or repeat_count == 0:
+            raise ValueError("Unsupported region expansion")
+
+        track = track_by_slot[ref.track_slot]
+        channel = channel_by_slot[ref.track_slot]
+
+        for repeat in range(repeat_count):
+            tick_offset = ref.start_tick + repeat * layout.length_ticks
+
+            for note in section.notes:
+                midi.addNote(
+                    track, channel, note.note,
+                    tick_offset + note.tick, note.duration, note.velocity,
+                )
+
+            for controller in section.controllers:
+                midi.addControllerEvent(
+                    track, channel,
+                    tick_offset + controller.tick,
+                    controller.controller, controller.value,
+                )
+
+            for bend in section.pitch_bends:
+                midi.addPitchWheelEvent(
+                    track, channel,
+                    tick_offset + bend.tick, bend.value,
+                )
+
+            for pressure in section.channel_pressures:
+                midi.addChannelPressure(
+                    track, channel,
+                    tick_offset + pressure.tick, pressure.value,
+                )
+
+    with output_path.open("wb") as handle:
+        midi.writeFile(handle)
 
 def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
     stream = ConstBitStream(candidate.blob)
@@ -419,6 +696,92 @@ def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
 
     return extracted
 
+def detect_drum_slots(candidate: CandidateBlob) -> set[int]:
+    blob = candidate.blob
+
+    RECORD_HEADER_SIZE = 36
+    INSTRUMENT_CATEGORY_RECORD_SIZE = 192
+    INSTRUMENT_CATEGORY_OFFSET = 80
+    TRACK_NAME_LENGTH_OFFSET = 158
+    TRACK_NAME_OFFSET = 160
+    TRACK_INSTRUMENT_GROUP_BIAS = 1
+
+    def records(marker: bytes) -> Iterable[tuple[int, int, int, int, int, int]]:
+        offset = 0
+
+        while True:
+            found = blob.find(marker, offset)
+            if found < 0:
+                return
+
+            offset = found + len(marker)
+            if found + RECORD_HEADER_SIZE > len(blob):
+                return
+
+            record_type, subtype, record_number, midi_id = struct.unpack_from(
+                "<HIII", blob, found + 4
+            )
+            data_length = struct.unpack_from("<I", blob, found + 28)[0]
+            payload_start = found + RECORD_HEADER_SIZE
+
+            if payload_start + data_length > len(blob):
+                continue
+
+            yield (
+                found,
+                record_type,
+                subtype,
+                record_number,
+                midi_id,
+                payload_start,
+            )
+
+    categories: dict[int, str] = {}
+
+    for offset, record_type, subtype, _, group_id, payload_start in records(b"UCuA"):
+        if (record_type, subtype) != (3, 14):
+            continue
+
+        data_length = struct.unpack_from("<I", blob, offset + 28)[0]
+        if data_length != INSTRUMENT_CATEGORY_RECORD_SIZE:
+            continue
+
+        category = blob[
+            payload_start + INSTRUMENT_CATEGORY_OFFSET:payload_start + data_length
+        ].split(b"\0", 1)[0].decode("utf-8", "replace")
+
+        categories[group_id] = category
+
+    drum_slots: set[int] = set()
+
+    for offset, record_type, subtype, track_slot, _, payload_start in records(b"ivnE"):
+        if (record_type, subtype) != (11, 20):
+            continue
+
+        data_length = struct.unpack_from("<I", blob, offset + 28)[0]
+        if data_length < TRACK_NAME_OFFSET:
+            continue
+
+        name_length = struct.unpack_from(
+            "<H", blob, payload_start + TRACK_NAME_LENGTH_OFFSET
+        )[0]
+
+        instrument_ref_offset = (
+            payload_start + TRACK_NAME_OFFSET
+            + name_length + name_length % 2
+        )
+        if instrument_ref_offset + 2 > payload_start + data_length:
+            continue
+
+        instrument_ref = struct.unpack_from(
+            "<H", blob, instrument_ref_offset
+        )[0]
+        group_id = instrument_ref - TRACK_INSTRUMENT_GROUP_BIAS
+
+        if categories.get(group_id) == "Drum Kit":
+            drum_slots.add(track_slot)
+
+    return drum_slots
 
 def write_midi(section: ExtractedSection, output_path: Path) -> None:
     midi = MIDIFile(
@@ -544,15 +907,27 @@ def main() -> int:
     best_candidate, best_sections = get_best_data(candidate_results)
 
     output_dir.mkdir(parents=True, exist_ok=True)
-
-    written_paths: list[Path] = []
-    for section in best_sections:
-        output_path = choose_output_path(project_dir, output_dir, best_sections, section)
-        write_midi(section, output_path)
-        written_paths.append(output_path)
-
     print(f"Selected source: {best_candidate.source_label}")
-    for section, output_path in zip(best_sections, written_paths):
+
+    layouts = extract_region_layouts(best_candidate)
+    references = extract_arrangement(best_candidate, best_sections)
+
+    if references:
+        output_path = output_dir / f"{sanitize_filename(project_dir.stem)}.mid"
+        drum_slots = detect_drum_slots(best_candidate)
+        print(f"Detected drum slots: {sorted(hex(slot) for slot in drum_slots)}")
+
+        write_arrangement_midi(
+            best_sections, references, layouts, output_path, drum_slots
+        )
+        print(f"Wrote {output_path} | tracks={len(set(ref.track_slot for ref in references))}")
+        return 0
+
+    for section in best_sections:
+        output_path = choose_output_path(
+            project_dir, output_dir, best_sections, section
+        )
+        write_midi(section, output_path)
         print(
             f"Wrote {output_path} | "
             f"section={section.name!r} notes={len(section.notes)} "
