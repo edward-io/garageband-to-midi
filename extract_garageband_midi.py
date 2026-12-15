@@ -412,6 +412,7 @@ def write_arrangement_midi(
     layouts: dict[tuple[int, int], RegionLayout],
     output_path: Path,
     drum_slots: set[int],
+    programs_by_slot: dict[int, int],
 ) -> None:
     by_number = {section.record_number: section for section in sections}
     if len(by_number) != len(sections):
@@ -433,8 +434,9 @@ def write_arrangement_midi(
         file_format=1,
         ticks_per_quarternote=TICKS_PER_QUARTER_NOTE,
         eventtime_is_ticks=True,
+        removeDuplicates=False,
+        deinterleave=False,
     )
-
     metadata = sections[0]
     midi.addTempo(0, 0, metadata.tempo_bpm)
     midi.addTimeSignature(
@@ -444,6 +446,10 @@ def write_arrangement_midi(
 
     for slot, track in track_by_slot.items():
         midi.addTrackName(track, 0, f"Track {slot:X}")
+        if slot not in drum_slots:
+            midi.addProgramChange(
+                track, channel_by_slot[slot], 0, programs_by_slot.get(slot, 0)
+            )
 
     for ref in references:
         section = by_number[ref.record_number]
@@ -458,39 +464,76 @@ def write_arrangement_midi(
         if expanded == UNBOUNDED_REGION_LENGTH:
             expanded = layout.length_ticks
 
-        repeat_count, remainder = divmod(expanded, layout.length_ticks)
-        if remainder or repeat_count == 0:
-            raise ValueError("Unsupported region expansion")
+        if expanded <= 0:
+            raise ValueError(
+                f"Invalid region length: record={ref.record_number}, "
+                f"expanded={expanded}"
+            )
+
+        repeat_count = (
+            expanded + layout.length_ticks - 1
+        ) // layout.length_ticks
 
         track = track_by_slot[ref.track_slot]
         channel = channel_by_slot[ref.track_slot]
 
         for repeat in range(repeat_count):
-            tick_offset = ref.start_tick + repeat * layout.length_ticks
+            repeat_start = repeat * layout.length_ticks
+            remaining = min(
+                layout.length_ticks,
+                expanded - repeat_start,
+            )
+            tick_offset = ref.start_tick + repeat_start
 
             for note in section.notes:
+                if note.tick >= remaining:
+                    continue
+
+                duration = min(note.duration, remaining - note.tick)
+                if duration <= 0:
+                    continue
+
                 midi.addNote(
-                    track, channel, note.note,
-                    tick_offset + note.tick, note.duration, note.velocity,
+                    track,
+                    channel,
+                    note.note,
+                    tick_offset + note.tick,
+                    duration,
+                    note.velocity,
                 )
 
             for controller in section.controllers:
+                if controller.tick >= remaining:
+                    continue
+
                 midi.addControllerEvent(
-                    track, channel,
+                    track,
+                    channel,
                     tick_offset + controller.tick,
-                    controller.controller, controller.value,
+                    controller.controller,
+                    controller.value,
                 )
 
             for bend in section.pitch_bends:
+                if bend.tick >= remaining:
+                    continue
+
                 midi.addPitchWheelEvent(
-                    track, channel,
-                    tick_offset + bend.tick, bend.value,
+                    track,
+                    channel,
+                    tick_offset + bend.tick,
+                    bend.value,
                 )
 
             for pressure in section.channel_pressures:
+                if pressure.tick >= remaining:
+                    continue
+
                 midi.addChannelPressure(
-                    track, channel,
-                    tick_offset + pressure.tick, pressure.value,
+                    track,
+                    channel,
+                    tick_offset + pressure.tick,
+                    pressure.value,
                 )
 
     with output_path.open("wb") as handle:
@@ -696,12 +739,50 @@ def extract_sections(candidate: CandidateBlob) -> list[ExtractedSection]:
 
     return extracted
 
-def detect_drum_slots(candidate: CandidateBlob) -> set[int]:
+GM_PROGRAM_HINTS = (
+    ("fm piano", 5),
+    ("electric piano", 2),
+    ("rhodes", 4),
+    ("piano", 0),
+    ("organ", 19),
+    ("guitar", 24),
+    ("bass", 38),
+    ("violin", 40),
+    ("strings", 48),
+    ("choir", 52),
+    ("trumpet", 56),
+    ("brass", 61),
+    ("sax", 65),
+    ("flute", 73),
+    ("bell", 10),
+    ("pad", 89),
+    ("dream", 90),
+    ("light", 89),
+    ("saw", 81),
+    ("lead", 80),
+)
+GM_ENGINE_DEFAULTS = {"Alchemy": 90, "Retro Synth": 81, "ES2": 80}
+
+
+def infer_gm_program(preset: str, category: str, engine: str) -> int:
+    description = f"{category} {preset}".casefold()
+    for keyword, program in GM_PROGRAM_HINTS:
+        if keyword in description:
+            return program
+    return GM_ENGINE_DEFAULTS.get(engine, 0)
+
+
+def detect_track_instruments(
+    candidate: CandidateBlob,
+) -> tuple[set[int], dict[int, int]]:
     blob = candidate.blob
 
     RECORD_HEADER_SIZE = 36
     INSTRUMENT_CATEGORY_RECORD_SIZE = 192
+    INSTRUMENT_PRESET_OFFSET = 16
     INSTRUMENT_CATEGORY_OFFSET = 80
+    INSTRUMENT_ENGINE_OFFSET = 120
+    INSTRUMENT_ENGINE_LIMIT = 160
     TRACK_NAME_LENGTH_OFFSET = 158
     TRACK_NAME_OFFSET = 160
     TRACK_INSTRUMENT_GROUP_BIAS = 1
@@ -736,23 +817,33 @@ def detect_drum_slots(candidate: CandidateBlob) -> set[int]:
                 payload_start,
             )
 
-    categories: dict[int, str] = {}
+    presets: dict[int, tuple[str, str]] = {}
+    engines: dict[int, str] = {}
 
     for offset, record_type, subtype, _, group_id, payload_start in records(b"UCuA"):
         if (record_type, subtype) != (3, 14):
             continue
 
         data_length = struct.unpack_from("<I", blob, offset + 28)[0]
-        if data_length != INSTRUMENT_CATEGORY_RECORD_SIZE:
-            continue
-
-        category = blob[
-            payload_start + INSTRUMENT_CATEGORY_OFFSET:payload_start + data_length
-        ].split(b"\0", 1)[0].decode("utf-8", "replace")
-
-        categories[group_id] = category
+        if data_length == INSTRUMENT_CATEGORY_RECORD_SIZE:
+            preset = blob[
+                payload_start + INSTRUMENT_PRESET_OFFSET:
+                payload_start + INSTRUMENT_CATEGORY_OFFSET
+            ].split(b"\0", 1)[0].decode("utf-8", "replace")
+            category = blob[
+                payload_start + INSTRUMENT_CATEGORY_OFFSET:payload_start + data_length
+            ].split(b"\0", 1)[0].decode("utf-8", "replace")
+            presets[group_id] = (preset, category)
+        elif data_length >= INSTRUMENT_ENGINE_LIMIT:
+            engine = blob[
+                payload_start + INSTRUMENT_ENGINE_OFFSET:
+                payload_start + INSTRUMENT_ENGINE_LIMIT
+            ].split(b"\0", 1)[0].decode("utf-8", "replace")
+            if engine in GM_ENGINE_DEFAULTS or engine == "Drum Kit":
+                engines[group_id] = engine
 
     drum_slots: set[int] = set()
+    programs_by_slot: dict[int, int] = {}
 
     for offset, record_type, subtype, track_slot, _, payload_start in records(b"ivnE"):
         if (record_type, subtype) != (11, 20):
@@ -777,11 +868,19 @@ def detect_drum_slots(candidate: CandidateBlob) -> set[int]:
             "<H", blob, instrument_ref_offset
         )[0]
         group_id = instrument_ref - TRACK_INSTRUMENT_GROUP_BIAS
+        if group_id not in presets:
+            continue
 
-        if categories.get(group_id) == "Drum Kit":
+        preset, category = presets[group_id]
+        if category == "Drum Kit":
             drum_slots.add(track_slot)
+        else:
+            programs_by_slot[track_slot] = infer_gm_program(
+                preset, category, engines.get(group_id, "")
+            )
 
-    return drum_slots
+    return drum_slots, programs_by_slot
+
 
 def write_midi(section: ExtractedSection, output_path: Path) -> None:
     midi = MIDIFile(
@@ -914,11 +1013,16 @@ def main() -> int:
 
     if references:
         output_path = output_dir / f"{sanitize_filename(project_dir.stem)}.mid"
-        drum_slots = detect_drum_slots(best_candidate)
+        drum_slots, programs_by_slot = detect_track_instruments(best_candidate)
         print(f"Detected drum slots: {sorted(hex(slot) for slot in drum_slots)}")
+        active_slots = {ref.track_slot for ref in references}
+        print(
+            f"GM programs: {sorted((hex(slot), programs_by_slot.get(slot, 0)) for slot in active_slots - drum_slots)}"
+        )
 
         write_arrangement_midi(
-            best_sections, references, layouts, output_path, drum_slots
+            best_sections, references, layouts, output_path,
+            drum_slots, programs_by_slot,
         )
         print(f"Wrote {output_path} | tracks={len(set(ref.track_slot for ref in references))}")
         return 0
