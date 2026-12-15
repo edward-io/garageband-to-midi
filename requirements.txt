@@ -1,2 +1,2 @@
-bitstring
+bitstring>=4.3,<5
 MIDIUtil
